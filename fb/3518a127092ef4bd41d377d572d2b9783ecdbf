@@ -1,0 +1,30 @@
+kindle_font_enabler.py
+  s_4784b868407d25::t_50bb655ce82053 116-119
+  s_4784b868407d25::t_d7af638646286d 1231-1233,1236
+  s_4784b868407d25::t_3c89cebada95e4 2-23,56-77,80-88,111-115,120-188
+  s_4784b868407d25::t_d9d02e0983f14a 594-596,604
+  s_4784b868407d25::t_7a3c9aa7b234ac 777-789
+  s_4784b868407d25::t_b17fb5b6fbe831 700
+  s_4784b868407d25::t_24e46baa96ab4c 797-799,803,809-816,820-821,829,833-834
+  s_4784b868407d25::t_146488c27fafb7 658
+  s_4784b868407d25::t_7ee8ef56606376 442-451,455-467,494-496
+  s_4784b868407d25::t_e073a662b76886 677-680
+  s_4784b868407d25::t_bd59cf6d824e9a 1027-1029,1039,1041-1042,1047-1048
+  s_4784b868407d25::t_262a7c64c81ca6 189-190
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "fb3518a127092ef4bd41d377d572d2b9783ecdbf",
+  "prompts": {},
+  "sessions": {
+    "s_4784b868407d25": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d9026871bffeQk7MuWwLoiG2HJ",
+        "model": "deepseek-v4.1-flash-free"
+      },
+      "human_author": "Harry Huang (Krankenstein) <haoyanghuang@qq.com>"
+    }
+  }
+}
