@@ -19,6 +19,7 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QCheckBox,
     QFileDialog,
     QHBoxLayout,
     QHeaderView,
@@ -59,6 +60,26 @@ STATUS_COLORS = {
     "na": QColor(0x75, 0x75, 0x75),
     "unknown": QColor(0xB2, 0x6A, 0x00),
 }
+
+
+class CheckTableWidgetItem(QTableWidgetItem):
+    def __lt__(self, other):
+        if isinstance(other, CheckTableWidgetItem):
+            return (self.checkState() == Qt.CheckState.Checked) < (
+                other.checkState() == Qt.CheckState.Checked
+            )
+        return super().__lt__(other)
+
+
+class NumericTableWidgetItem(QTableWidgetItem):
+    def __init__(self, text, value):
+        super().__init__(text)
+        self.value = value
+
+    def __lt__(self, other):
+        if isinstance(other, NumericTableWidgetItem):
+            return self.value < other.value
+        return super().__lt__(other)
 
 
 def _decode_text(raw):
@@ -309,6 +330,19 @@ def title_with_postfix(title, postfix):
     return f"{title}{postfix}"
 
 
+def ensure_sdr_folder(book_path):
+    folder = os.path.dirname(book_path)
+    stem = os.path.splitext(os.path.basename(book_path))[0]
+    sdr_path = os.path.join(folder, f"{stem}.sdr")
+    if os.path.isdir(sdr_path):
+        return sdr_path, None
+    try:
+        os.makedirs(sdr_path, exist_ok=True)
+        return sdr_path, None
+    except OSError as exc:
+        return sdr_path, exc
+
+
 def find_books(root):
     paths = []
     for dirpath, dirnames, filenames in os.walk(root):
@@ -373,7 +407,7 @@ class ScanWorker(QThread):
 class ConvertWorker(QThread):
     progress = Signal(int, int, str)
     log = Signal(str)
-    file_done = Signal(str, bool, str)
+    file_done = Signal(str, bool, str, bool)
     finished_all = Signal(int, int)
 
     def __init__(self, converter, tasks, parent=None):
@@ -432,14 +466,35 @@ class ConvertWorker(QThread):
                 break
 
             if return_code == 0 and os.path.exists(output_path):
+                sdr_path, sdr_error = ensure_sdr_folder(output_path)
+                if sdr_error is None:
+                    self.log.emit(f"  Created sidecar folder: {sdr_path}")
+                else:
+                    self.log.emit(
+                        f"  Warning: could not create sidecar folder "
+                        f"{sdr_path}: {sdr_error}"
+                    )
+
+                removed = False
+                if task.get("remove_input"):
+                    try:
+                        os.remove(input_path)
+                        removed = True
+                        self.log.emit(f"  Removed original: {input_path}")
+                    except OSError as exc:
+                        self.log.emit(
+                            f"  Warning: could not remove original "
+                            f"{input_path}: {exc}"
+                        )
+
                 succeeded += 1
-                self.file_done.emit(input_path, True, output_path)
+                self.file_done.emit(input_path, True, output_path, removed)
                 self.log.emit(
                     f"  OK -> {output_path} ({time.time() - started:.1f}s)"
                 )
             else:
                 failed += 1
-                self.file_done.emit(input_path, False, output or "")
+                self.file_done.emit(input_path, False, output or "", False)
                 self.log.emit(f"  FAILED (exit code {return_code})")
                 for line in (output or "").strip().splitlines()[-10:]:
                     self.log.emit(f"    {line}")
@@ -455,7 +510,7 @@ class MainWindow(QMainWindow):
 
         self.books = []
         self._paths = set()
-        self._row_by_path = {}
+        self._book_by_path = {}
         self._root = ""
         self._scanning = False
         self._converting = False
@@ -499,7 +554,8 @@ class MainWindow(QMainWindow):
 
         hint = QLabel(
             "Output is written next to the original as <name><postfix>.azw3; "
-            "the postfix is also appended to the book title."
+            "the postfix is also appended to the book title. A matching .sdr "
+            "sidecar folder is created when possible."
         )
         hint.setStyleSheet("color: #666;")
         layout.addWidget(hint)
@@ -521,6 +577,9 @@ class MainWindow(QMainWindow):
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSortIndicator(1, Qt.SortOrder.AscendingOrder)
+        header.setSortIndicatorShown(True)
+        self.table.setSortingEnabled(True)
         self.table.itemChanged.connect(self.on_item_changed)
         layout.addWidget(self.table, 1)
 
@@ -531,6 +590,13 @@ class MainWindow(QMainWindow):
         self.select_none_btn = QPushButton("Select none")
         self.select_none_btn.clicked.connect(self.select_none)
         action_row.addWidget(self.select_none_btn)
+        action_row.addSpacing(12)
+        self.remove_old_check = QCheckBox("Remove original after conversion")
+        self.remove_old_check.setToolTip(
+            "When enabled, the original file is deleted after its AZW3 copy "
+            "has been created successfully."
+        )
+        action_row.addWidget(self.remove_old_check)
         self.summary_label = QLabel("No books scanned.")
         action_row.addSpacing(12)
         action_row.addWidget(self.summary_label, 1)
@@ -601,7 +667,8 @@ class MainWindow(QMainWindow):
         self._root = root
         self.books.clear()
         self._paths.clear()
-        self._row_by_path.clear()
+        self._book_by_path.clear()
+        self.table.setSortingEnabled(False)
         self._populating = True
         self.table.setRowCount(0)
         self._populating = False
@@ -638,6 +705,7 @@ class MainWindow(QMainWindow):
         self.scan_btn.setEnabled(True)
         self.select_all_btn.setEnabled(True)
         self.select_none_btn.setEnabled(True)
+        self.table.setSortingEnabled(True)
         self.log(f"Scan complete: {len(self.books)} book files.")
         self.statusBar().showMessage("Scan complete.")
         self.update_controls()
@@ -647,14 +715,17 @@ class MainWindow(QMainWindow):
         if path in self._paths:
             return
         self._paths.add(path)
-        self._row_by_path[path] = len(self.books)
         self.books.append(book)
+        self._book_by_path[path] = book
 
+        sorting = self.table.isSortingEnabled()
+        if sorting:
+            self.table.setSortingEnabled(False)
         row = self.table.rowCount()
         self._populating = True
         self.table.insertRow(row)
 
-        check_item = QTableWidgetItem()
+        check_item = CheckTableWidgetItem()
         if book["fixable"]:
             check_item.setFlags(
                 Qt.ItemFlag.ItemIsUserCheckable
@@ -672,56 +743,84 @@ class MainWindow(QMainWindow):
         if book["authors"]:
             tooltip = f"{book['title']}\n{book['authors']}\n\n{book['path']}"
         title_item.setToolTip(tooltip)
+        title_item.setData(Qt.ItemDataRole.UserRole, book)
         self.table.setItem(row, 1, title_item)
 
         file_item = QTableWidgetItem(book["rel"])
         file_item.setToolTip(book["path"])
+        file_item.setData(Qt.ItemDataRole.UserRole, book)
         self.table.setItem(row, 2, file_item)
 
         format_item = QTableWidgetItem(book["ext"].lstrip(".").upper())
         format_item.setTextAlignment(
             Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter
         )
+        format_item.setData(Qt.ItemDataRole.UserRole, book)
         self.table.setItem(row, 3, format_item)
 
         status_item = QTableWidgetItem(book["status"])
         status_item.setForeground(STATUS_COLORS.get(book["level"], QColor("black")))
         if book["detail"]:
             status_item.setToolTip(book["detail"])
+        status_item.setData(Qt.ItemDataRole.UserRole, book)
         self.table.setItem(row, 4, status_item)
 
-        size_item = QTableWidgetItem(human_size(book["size"]))
+        size_item = NumericTableWidgetItem(human_size(book["size"]), book["size"])
         size_item.setTextAlignment(
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         )
+        size_item.setData(Qt.ItemDataRole.UserRole, book)
         self.table.setItem(row, 5, size_item)
 
         self._populating = False
+        if sorting:
+            self.table.setSortingEnabled(True)
         if not self._scanning:
             self.update_controls()
 
+    def book_at_row(self, row):
+        item = self.table.item(row, 1)
+        if item is None:
+            return None
+        book = item.data(Qt.ItemDataRole.UserRole)
+        if book is None:
+            return None
+        return self._book_by_path.get(book["path"], book)
+
+    def row_for_path(self, path):
+        for row in range(self.table.rowCount()):
+            book = self.book_at_row(row)
+            if book is not None and book["path"] == path:
+                return row
+        return None
+
     def checked_books(self):
         selected = []
-        for row, book in enumerate(self.books):
+        for row in range(self.table.rowCount()):
+            book = self.book_at_row(row)
+            if book is None or not book.get("fixable"):
+                continue
             item = self.table.item(row, 0)
-            if item and item.checkState() == Qt.CheckState.Checked:
+            if item is not None and item.checkState() == Qt.CheckState.Checked:
                 selected.append(book)
         return selected
 
     def select_all_fixable(self):
         self._populating = True
-        for row, book in enumerate(self.books):
+        for row in range(self.table.rowCount()):
+            book = self.book_at_row(row)
             item = self.table.item(row, 0)
-            if item and book["fixable"]:
+            if book is not None and book["fixable"] and item is not None:
                 item.setCheckState(Qt.CheckState.Checked)
         self._populating = False
         self.update_controls()
 
     def select_none(self):
         self._populating = True
-        for row, book in enumerate(self.books):
+        for row in range(self.table.rowCount()):
+            book = self.book_at_row(row)
             item = self.table.item(row, 0)
-            if item and book["fixable"]:
+            if book is not None and book["fixable"] and item is not None:
                 item.setCheckState(Qt.CheckState.Unchecked)
         self._populating = False
         self.update_controls()
@@ -774,6 +873,7 @@ class MainWindow(QMainWindow):
         converter = resolved
 
         tasks = []
+        remove_old = self.remove_old_check.isChecked()
         for book in books:
             input_path = book["path"]
             output_path = output_path_for(input_path, postfix)
@@ -785,6 +885,7 @@ class MainWindow(QMainWindow):
                     "input": input_path,
                     "output": output_path,
                     "title": new_title,
+                    "remove_input": remove_old,
                 }
             )
 
@@ -828,6 +929,7 @@ class MainWindow(QMainWindow):
         self.browse_converter_btn.setEnabled(False)
         self.select_all_btn.setEnabled(False)
         self.select_none_btn.setEnabled(False)
+        self.remove_old_check.setEnabled(False)
         self.table.setEnabled(False)
         self.stop_btn.setEnabled(True)
         self.log_edit.clear()
@@ -860,32 +962,39 @@ class MainWindow(QMainWindow):
         self.summary_label.setText(f"Converting {index}/{total}: {name}")
         self.statusBar().showMessage(f"Converting {index}/{total}: {name}")
 
-    def on_file_done(self, input_path, success, output_path):
-        row = self._row_by_path.get(input_path)
-        if row is not None and row < len(self.books):
-            book = self.books[row]
+    def on_file_done(self, input_path, success, output_path, removed):
+        sorting = self.table.isSortingEnabled()
+        if sorting:
+            self.table.setSortingEnabled(False)
+        self._populating = True
+        row = self.row_for_path(input_path)
+        if row is not None:
+            book = self.book_at_row(row)
             item = self.table.item(row, 0)
-            if success:
+            if book is not None and success:
                 book["fixable"] = False
-                book["status"] = f"Converted - {os.path.basename(output_path)}"
+                book["status"] = (
+                    f"{'Removed' if removed else 'Converted'} - "
+                    f"{os.path.basename(output_path)}"
+                )
                 book["level"] = "ok"
                 if item is not None:
-                    self._populating = True
-                    blank = QTableWidgetItem()
+                    blank = CheckTableWidgetItem()
                     blank.setFlags(Qt.ItemFlag.NoItemFlags)
+                    blank.setData(Qt.ItemDataRole.UserRole, book)
                     self.table.setItem(row, 0, blank)
-                    self._populating = False
                 status_item = self.table.item(row, 4)
                 if status_item is not None:
                     status_item.setText(book["status"])
                     status_item.setForeground(STATUS_COLORS["ok"])
-            else:
+            elif book is not None:
                 book["status"] = "FAILED - see log"
                 book["level"] = "unknown"
                 status_item = self.table.item(row, 4)
                 if status_item is not None:
                     status_item.setText(book["status"])
                     status_item.setForeground(STATUS_COLORS["unknown"])
+        self._populating = False
         self.progress.setValue(self.progress.value() + 1)
 
         if success and output_path and output_path not in self._paths:
@@ -895,6 +1004,9 @@ class MainWindow(QMainWindow):
                 new_book = None
             if new_book is not None:
                 self.add_book(new_book)
+
+        if sorting:
+            self.table.setSortingEnabled(True)
 
     def on_convert_finished(self, succeeded, failed):
         self._converting = False
@@ -924,6 +1036,7 @@ class MainWindow(QMainWindow):
         self.browse_converter_btn.setEnabled(True)
         self.select_all_btn.setEnabled(True)
         self.select_none_btn.setEnabled(True)
+        self.remove_old_check.setEnabled(True)
         self.table.setEnabled(True)
         self.update_controls()
 
