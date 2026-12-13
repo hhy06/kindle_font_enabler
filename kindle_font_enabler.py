@@ -1,0 +1,948 @@
+#!/usr/bin/env python3
+"""Kindle font enabler.
+
+Scans a Kindle device, flags books that are limited to the device's built-in
+fonts (old MOBI7 / PalmDOC files), and converts selected ones to AZW3/KF8
+with calibre's ebook-convert so that custom fonts become selectable.
+"""
+
+import os
+import shlex
+import shutil
+import struct
+import subprocess
+import sys
+import time
+
+from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QFileDialog,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+DEFAULT_DEVICE_PATH = "/media/hhy06/KPW/"
+DEFAULT_CONVERTER = "/usr/bin/ebook-convert"
+DEFAULT_POSTFIX = "-fontmod"
+
+BOOK_EXTENSIONS = {
+    ".mobi",
+    ".azw",
+    ".azw3",
+    ".azw4",
+    ".prc",
+    ".pdb",
+    ".kfx",
+    ".pdf",
+    ".txt",
+    ".epub",
+}
+MOBI_EXTENSIONS = {".mobi", ".azw", ".prc", ".pdb"}
+
+STATUS_COLORS = {
+    "ok": QColor(0x2E, 0x7D, 0x32),
+    "limited": QColor(0xC6, 0x28, 0x28),
+    "na": QColor(0x75, 0x75, 0x75),
+    "unknown": QColor(0xB2, 0x6A, 0x00),
+}
+
+
+def _decode_text(raw):
+    if not raw:
+        return ""
+    for encoding in ("utf-8", "utf-16-le", "cp1252"):
+        try:
+            text = raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+        text = text.strip("\x00").strip()
+        if text:
+            return text
+    return raw.decode("utf-8", "replace").strip("\x00").strip()
+
+
+def _record_offsets(f, count):
+    f.seek(78)
+    raw = f.read(count * 8)
+    offsets = []
+    for i in range(count):
+        chunk = raw[i * 8 : i * 8 + 4]
+        if len(chunk) < 4:
+            break
+        offsets.append(struct.unpack(">I", chunk)[0])
+    return offsets
+
+
+def inspect_mobi(path):
+    """Read the PalmDB/MOBI header and return format and metadata details."""
+    info = {
+        "version": None,
+        "encrypted": False,
+        "is_kf8": False,
+        "title": "",
+        "authors": "",
+    }
+    file_size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        header = f.read(78)
+        if len(header) < 78:
+            raise ValueError("truncated PalmDB header")
+        record_count = struct.unpack(">H", header[76:78])[0]
+        if record_count < 1:
+            raise ValueError("no records")
+        offsets = _record_offsets(f, record_count)
+        if not offsets:
+            raise ValueError("no record offsets")
+        record0_end = offsets[1] if len(offsets) > 1 else file_size
+        record0_len = record0_end - offsets[0]
+        if record0_len <= 0 or offsets[0] + record0_len > file_size:
+            raise ValueError("invalid first record")
+        f.seek(offsets[0])
+        record0 = f.read(record0_len)
+
+        if len(record0) < 16:
+            raise ValueError("truncated record 0")
+        _, _, _, _, _, encryption = struct.unpack(">HHIHHH", record0[:14])
+        info["encrypted"] = encryption != 0
+
+        if record0[16:20] != b"MOBI":
+            info["version"] = 0
+            return info
+
+        mobi = record0[16:]
+        if len(mobi) < 0x74:
+            raise ValueError("truncated MOBI header")
+        header_len = struct.unpack(">I", mobi[4:8])[0]
+        info["version"] = struct.unpack(">I", mobi[20:24])[0]
+
+        full_name_offset, full_name_length = struct.unpack(">II", mobi[0x44:0x4C])
+        full_name = ""
+        if (
+            0 < full_name_offset
+            and full_name_offset + full_name_length <= len(record0)
+        ):
+            full_name = _decode_text(
+                record0[full_name_offset : full_name_offset + full_name_length]
+            )
+
+        exth = {}
+        exth_flags = struct.unpack(">I", mobi[0x70:0x74])[0]
+        if exth_flags & 0x40:
+            exth_pos = 16 + header_len
+            if record0[exth_pos : exth_pos + 4] == b"EXTH":
+                exth_count = struct.unpack(">I", record0[exth_pos + 8 : exth_pos + 12])[0]
+                pos = exth_pos + 12
+                for _ in range(exth_count):
+                    if pos + 8 > len(record0):
+                        break
+                    record_type, record_len = struct.unpack(
+                        ">II", record0[pos : pos + 8]
+                    )
+                    if record_len < 8 or pos + record_len > len(record0):
+                        break
+                    exth.setdefault(record_type, []).append(
+                        record0[pos + 8 : pos + record_len]
+                    )
+                    pos += record_len
+
+        title = ""
+        if 503 in exth:
+            title = _decode_text(exth[503][0])
+        info["title"] = title or full_name
+        info["authors"] = " & ".join(
+            author
+            for author in (_decode_text(raw) for raw in exth.get(100, []))
+            if author
+        )
+
+        is_kf8 = info["version"] >= 8
+        if not is_kf8 and exth.get(121):
+            boundary = exth[121][0]
+            if len(boundary) >= 4:
+                kf8_record = struct.unpack(">I", boundary[:4])[0]
+
+                def record_prefix(index):
+                    if not 0 <= index < len(offsets):
+                        return b""
+                    f.seek(offsets[index])
+                    return f.read(16)
+
+                previous = record_prefix(kf8_record - 1)
+                current = record_prefix(kf8_record)
+                if previous.startswith(b"BOUNDARY") or (
+                    current.startswith(b"\x00" * 12) and b"MOBI" in current
+                ):
+                    is_kf8 = True
+        info["is_kf8"] = is_kf8
+
+    return info
+
+
+def human_size(size):
+    value = float(size)
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024 or unit == "GB":
+            if unit == "B":
+                return f"{value:.0f} B"
+            return f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} GB"
+
+
+def analyze_book(path, root):
+    extension = os.path.splitext(path)[1].lower()
+    stem = os.path.splitext(os.path.basename(path))[0]
+    book = {
+        "path": path,
+        "rel": os.path.relpath(path, root),
+        "ext": extension,
+        "size": os.path.getsize(path),
+        "title": stem,
+        "authors": "",
+        "status": "Unknown",
+        "detail": "",
+        "level": "unknown",
+        "limited": False,
+        "fixable": False,
+    }
+
+    if extension in MOBI_EXTENSIONS:
+        try:
+            info = inspect_mobi(path)
+        except Exception as exc:
+            book["status"] = f"UNREADABLE - {exc}"
+            book["detail"] = "Could not read the MOBI header."
+            book["level"] = "unknown"
+            return book
+
+        if info["title"]:
+            book["title"] = info["title"]
+        book["authors"] = info["authors"]
+        book["detail"] = (
+            f"MOBI version {info['version']}, "
+            f"{'encrypted' if info['encrypted'] else 'not encrypted'}, "
+            f"{'KF8 section present' if info['is_kf8'] else 'MOBI7 only'}"
+        )
+        if info["is_kf8"]:
+            book["status"] = "OK - KF8 (custom fonts work)"
+            book["level"] = "ok"
+        elif info["encrypted"]:
+            book["status"] = "LIMITED - MOBI7, DRM-protected (cannot convert)"
+            book["detail"] += " DRM must be removed before conversion."
+            book["level"] = "limited"
+            book["limited"] = True
+        else:
+            if info["version"] == 0:
+                book["status"] = "LIMITED - PalmDOC (4 fonts only)"
+            else:
+                book["status"] = "LIMITED - MOBI7 (4 fonts only)"
+            book["level"] = "limited"
+            book["limited"] = True
+            book["fixable"] = True
+
+    elif extension == ".azw3":
+        try:
+            info = inspect_mobi(path)
+            if info["title"]:
+                book["title"] = info["title"]
+            book["authors"] = info["authors"]
+        except Exception:
+            pass
+        book["status"] = "OK - AZW3/KF8 (custom fonts work)"
+        book["level"] = "ok"
+
+    elif extension == ".azw4":
+        book["status"] = "N/A - Print Replica"
+        book["level"] = "na"
+
+    elif extension == ".kfx":
+        book["status"] = "OK - KFX (custom fonts work)"
+        book["level"] = "ok"
+
+    elif extension == ".pdf":
+        book["status"] = "N/A - PDF (fixed layout)"
+        book["level"] = "na"
+
+    elif extension == ".txt":
+        book["status"] = "N/A - TXT"
+        book["level"] = "na"
+
+    elif extension == ".epub":
+        book["status"] = "N/A - EPUB"
+        book["level"] = "na"
+
+    return book
+
+
+def output_path_for(path, postfix):
+    folder = os.path.dirname(path)
+    stem = os.path.splitext(os.path.basename(path))[0]
+    suffix = f"{postfix}.azw3"
+    max_stem_bytes = 255 - len(suffix.encode("utf-8"))
+    encoded = stem.encode("utf-8")
+    if len(encoded) > max_stem_bytes:
+        encoded = encoded[:max_stem_bytes]
+        stem = encoded.decode("utf-8", "ignore")
+    return os.path.join(folder, f"{stem}{suffix}")
+
+
+def title_with_postfix(title, postfix):
+    title = (title or "").strip()
+    if not postfix:
+        return title
+    if title.endswith(postfix):
+        return title
+    return f"{title}{postfix}"
+
+
+def find_books(root):
+    paths = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(
+            name for name in dirnames if not name.startswith(".")
+        )
+        for filename in sorted(filenames):
+            if filename.startswith(".") or filename.startswith("._"):
+                continue
+            if os.path.splitext(filename)[1].lower() in BOOK_EXTENSIONS:
+                paths.append(os.path.join(dirpath, filename))
+    return paths
+
+
+class ScanWorker(QThread):
+    book_found = Signal(object)
+    status = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, root, parent=None):
+        super().__init__(parent)
+        self.root = root
+        self._stop = False
+
+    def stop(self):
+        self._stop = True
+
+    def run(self):
+        try:
+            paths = find_books(self.root)
+        except Exception as exc:
+            self.failed.emit(f"Could not scan device: {exc}")
+            return
+
+        self.status.emit(f"Found {len(paths)} book files, inspecting...")
+        for index, path in enumerate(paths, 1):
+            if self._stop:
+                return
+            self.status.emit(
+                f"Inspecting {index}/{len(paths)}: {os.path.basename(path)}"
+            )
+            try:
+                book = analyze_book(path, self.root)
+            except Exception as exc:
+                book = {
+                    "path": path,
+                    "rel": os.path.relpath(path, self.root),
+                    "ext": os.path.splitext(path)[1].lower(),
+                    "size": 0,
+                    "title": os.path.splitext(os.path.basename(path))[0],
+                    "authors": "",
+                    "status": f"UNREADABLE - {exc}",
+                    "detail": "",
+                    "level": "unknown",
+                    "limited": False,
+                    "fixable": False,
+                }
+            self.book_found.emit(book)
+        self.status.emit(f"Scan complete: {len(paths)} book files.")
+
+
+class ConvertWorker(QThread):
+    progress = Signal(int, int, str)
+    log = Signal(str)
+    file_done = Signal(str, bool, str)
+    finished_all = Signal(int, int)
+
+    def __init__(self, converter, tasks, parent=None):
+        super().__init__(parent)
+        self.converter = converter
+        self.tasks = tasks
+        self._stop = False
+        self._proc = None
+
+    def stop(self):
+        self._stop = True
+        process = self._proc
+        if process is not None and process.poll() is None:
+            try:
+                process.terminate()
+            except Exception:
+                pass
+
+    def run(self):
+        succeeded = 0
+        failed = 0
+        for index, task in enumerate(self.tasks, 1):
+            if self._stop:
+                break
+            input_path = task["input"]
+            output_path = task["output"]
+            self.progress.emit(index, len(self.tasks), os.path.basename(input_path))
+            self.log.emit(f"[{index}/{len(self.tasks)}] {input_path}")
+            command = [
+                self.converter,
+                input_path,
+                output_path,
+                "--title",
+                task["title"],
+            ]
+            self.log.emit("  " + " ".join(shlex.quote(part) for part in command))
+            started = time.time()
+            try:
+                self._proc = subprocess.Popen(
+                    command,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                output = self._proc.communicate()[0] or ""
+                return_code = self._proc.returncode
+            except Exception as exc:
+                output = str(exc)
+                return_code = -1
+            finally:
+                self._proc = None
+
+            if self._stop:
+                self.log.emit("  Cancelled.")
+                break
+
+            if return_code == 0 and os.path.exists(output_path):
+                succeeded += 1
+                self.file_done.emit(input_path, True, output_path)
+                self.log.emit(
+                    f"  OK -> {output_path} ({time.time() - started:.1f}s)"
+                )
+            else:
+                failed += 1
+                self.file_done.emit(input_path, False, output or "")
+                self.log.emit(f"  FAILED (exit code {return_code})")
+                for line in (output or "").strip().splitlines()[-10:]:
+                    self.log.emit(f"    {line}")
+
+        self.finished_all.emit(succeeded, failed)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Kindle Font Enabler")
+        self.resize(1150, 760)
+
+        self.books = []
+        self._paths = set()
+        self._row_by_path = {}
+        self._root = ""
+        self._scanning = False
+        self._converting = False
+        self._populating = False
+        self.scan_thread = None
+        self.convert_thread = None
+
+        central = QWidget(self)
+        self.setCentralWidget(central)
+        layout = QVBoxLayout(central)
+
+        device_row = QHBoxLayout()
+        device_row.addWidget(QLabel("Kindle device:"))
+        self.path_edit = QLineEdit(DEFAULT_DEVICE_PATH)
+        self.path_edit.setPlaceholderText("e.g. /media/youruser/KPW/")
+        device_row.addWidget(self.path_edit, 1)
+        self.browse_device_btn = QPushButton("Browse...")
+        self.browse_device_btn.clicked.connect(self.browse_device)
+        device_row.addWidget(self.browse_device_btn)
+        self.scan_btn = QPushButton("Scan")
+        self.scan_btn.clicked.connect(self.start_scan)
+        device_row.addWidget(self.scan_btn)
+        layout.addLayout(device_row)
+
+        option_row = QHBoxLayout()
+        option_row.addWidget(QLabel("Postfix:"))
+        self.postfix_edit = QLineEdit(DEFAULT_POSTFIX)
+        self.postfix_edit.setMaximumWidth(180)
+        self.postfix_edit.setToolTip(
+            "Added to the output filename and to the title shown in the Kindle library."
+        )
+        option_row.addWidget(self.postfix_edit)
+        option_row.addSpacing(16)
+        option_row.addWidget(QLabel("ebook-convert:"))
+        self.converter_edit = QLineEdit(DEFAULT_CONVERTER)
+        option_row.addWidget(self.converter_edit, 1)
+        self.browse_converter_btn = QPushButton("Browse...")
+        self.browse_converter_btn.clicked.connect(self.browse_converter)
+        option_row.addWidget(self.browse_converter_btn)
+        layout.addLayout(option_row)
+
+        hint = QLabel(
+            "Output is written next to the original as <name><postfix>.azw3; "
+            "the postfix is also appended to the book title."
+        )
+        hint.setStyleSheet("color: #666;")
+        layout.addWidget(hint)
+
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(
+            ["Fix", "Title", "File", "Format", "Custom fonts", "Size"]
+        )
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        self.table.setWordWrap(False)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.itemChanged.connect(self.on_item_changed)
+        layout.addWidget(self.table, 1)
+
+        action_row = QHBoxLayout()
+        self.select_all_btn = QPushButton("Select all fixable")
+        self.select_all_btn.clicked.connect(self.select_all_fixable)
+        action_row.addWidget(self.select_all_btn)
+        self.select_none_btn = QPushButton("Select none")
+        self.select_none_btn.clicked.connect(self.select_none)
+        action_row.addWidget(self.select_none_btn)
+        self.summary_label = QLabel("No books scanned.")
+        action_row.addSpacing(12)
+        action_row.addWidget(self.summary_label, 1)
+        self.convert_btn = QPushButton("Convert selected")
+        self.convert_btn.setDefault(True)
+        self.convert_btn.setEnabled(False)
+        self.convert_btn.clicked.connect(self.start_convert)
+        action_row.addWidget(self.convert_btn)
+        self.stop_btn = QPushButton("Stop")
+        self.stop_btn.setEnabled(False)
+        self.stop_btn.clicked.connect(self.stop_convert)
+        action_row.addWidget(self.stop_btn)
+        layout.addLayout(action_row)
+
+        self.progress = QProgressBar()
+        self.progress.setVisible(False)
+        layout.addWidget(self.progress)
+
+        self.log_edit = QPlainTextEdit()
+        self.log_edit.setReadOnly(True)
+        self.log_edit.setMaximumBlockCount(5000)
+        self.log_edit.setPlaceholderText("Conversion log")
+        self.log_edit.setMinimumHeight(130)
+        layout.addWidget(self.log_edit)
+
+        self.statusBar().showMessage("Ready.")
+
+    def log(self, text):
+        self.log_edit.appendPlainText(text)
+        scrollbar = self.log_edit.verticalScrollBar()
+        scrollbar.setValue(scrollbar.maximum())
+
+    def browse_device(self):
+        folder = QFileDialog.getExistingDirectory(
+            self,
+            "Select Kindle device",
+            self.path_edit.text().strip() or "/media",
+        )
+        if folder:
+            self.path_edit.setText(folder)
+
+    def browse_converter(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select ebook-convert",
+            os.path.dirname(self.converter_edit.text().strip()) or "/usr/bin",
+        )
+        if path:
+            self.converter_edit.setText(path)
+
+    def start_scan(self):
+        if self._scanning or self._converting:
+            return
+        root = self.path_edit.text().strip()
+        if not root:
+            QMessageBox.warning(self, "No device path", "Please choose a device path.")
+            return
+        root = os.path.abspath(os.path.expanduser(root))
+        self.path_edit.setText(root)
+        if not os.path.isdir(root):
+            QMessageBox.warning(
+                self,
+                "Kindle not found",
+                f"The device path does not exist or is not a folder:\n{root}",
+            )
+            return
+
+        self._root = root
+        self.books.clear()
+        self._paths.clear()
+        self._row_by_path.clear()
+        self._populating = True
+        self.table.setRowCount(0)
+        self._populating = False
+
+        self._scanning = True
+        self.scan_btn.setEnabled(False)
+        self.convert_btn.setEnabled(False)
+        self.select_all_btn.setEnabled(False)
+        self.select_none_btn.setEnabled(False)
+        self.log_edit.clear()
+        self.log(f"Scanning {root} ...")
+        self.summary_label.setText("Scanning...")
+        self.statusBar().showMessage("Scanning device...")
+        self.progress.setVisible(True)
+        self.progress.setRange(0, 0)
+
+        thread = ScanWorker(root, self)
+        thread.book_found.connect(self.add_book)
+        thread.status.connect(self.statusBar().showMessage)
+        thread.failed.connect(self.on_scan_failed)
+        thread.finished.connect(self.on_scan_thread_finished)
+        thread.finished.connect(thread.deleteLater)
+        self.scan_thread = thread
+        thread.start()
+
+    def on_scan_failed(self, message):
+        self.log(message)
+        QMessageBox.warning(self, "Scan failed", message)
+
+    def on_scan_thread_finished(self):
+        self._scanning = False
+        self.scan_thread = None
+        self.progress.setVisible(False)
+        self.scan_btn.setEnabled(True)
+        self.select_all_btn.setEnabled(True)
+        self.select_none_btn.setEnabled(True)
+        self.log(f"Scan complete: {len(self.books)} book files.")
+        self.statusBar().showMessage("Scan complete.")
+        self.update_controls()
+
+    def add_book(self, book):
+        path = book["path"]
+        if path in self._paths:
+            return
+        self._paths.add(path)
+        self._row_by_path[path] = len(self.books)
+        self.books.append(book)
+
+        row = self.table.rowCount()
+        self._populating = True
+        self.table.insertRow(row)
+
+        check_item = QTableWidgetItem()
+        if book["fixable"]:
+            check_item.setFlags(
+                Qt.ItemFlag.ItemIsUserCheckable
+                | Qt.ItemFlag.ItemIsEnabled
+                | Qt.ItemFlag.ItemIsSelectable
+            )
+            check_item.setCheckState(Qt.CheckState.Unchecked)
+        else:
+            check_item.setFlags(Qt.ItemFlag.NoItemFlags)
+        check_item.setData(Qt.ItemDataRole.UserRole, book)
+        self.table.setItem(row, 0, check_item)
+
+        title_item = QTableWidgetItem(book["title"])
+        tooltip = book["path"]
+        if book["authors"]:
+            tooltip = f"{book['title']}\n{book['authors']}\n\n{book['path']}"
+        title_item.setToolTip(tooltip)
+        self.table.setItem(row, 1, title_item)
+
+        file_item = QTableWidgetItem(book["rel"])
+        file_item.setToolTip(book["path"])
+        self.table.setItem(row, 2, file_item)
+
+        format_item = QTableWidgetItem(book["ext"].lstrip(".").upper())
+        format_item.setTextAlignment(
+            Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter
+        )
+        self.table.setItem(row, 3, format_item)
+
+        status_item = QTableWidgetItem(book["status"])
+        status_item.setForeground(STATUS_COLORS.get(book["level"], QColor("black")))
+        if book["detail"]:
+            status_item.setToolTip(book["detail"])
+        self.table.setItem(row, 4, status_item)
+
+        size_item = QTableWidgetItem(human_size(book["size"]))
+        size_item.setTextAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        self.table.setItem(row, 5, size_item)
+
+        self._populating = False
+        if not self._scanning:
+            self.update_controls()
+
+    def checked_books(self):
+        selected = []
+        for row, book in enumerate(self.books):
+            item = self.table.item(row, 0)
+            if item and item.checkState() == Qt.CheckState.Checked:
+                selected.append(book)
+        return selected
+
+    def select_all_fixable(self):
+        self._populating = True
+        for row, book in enumerate(self.books):
+            item = self.table.item(row, 0)
+            if item and book["fixable"]:
+                item.setCheckState(Qt.CheckState.Checked)
+        self._populating = False
+        self.update_controls()
+
+    def select_none(self):
+        self._populating = True
+        for row, book in enumerate(self.books):
+            item = self.table.item(row, 0)
+            if item and book["fixable"]:
+                item.setCheckState(Qt.CheckState.Unchecked)
+        self._populating = False
+        self.update_controls()
+
+    def on_item_changed(self, item):
+        if self._populating:
+            return
+        if item.column() == 0:
+            self.update_controls()
+
+    def update_controls(self):
+        if self._scanning or self._converting:
+            self.convert_btn.setEnabled(False)
+            return
+        fixable = sum(1 for book in self.books if book["fixable"])
+        selected = len(self.checked_books())
+        self.convert_btn.setEnabled(selected > 0)
+        self.summary_label.setText(
+            f"{len(self.books)} books | {fixable} need fixing | {selected} selected"
+        )
+
+    def start_convert(self):
+        if self._scanning or self._converting:
+            return
+        postfix = self.postfix_edit.text()
+        if "/" in postfix or "\\" in postfix or "\x00" in postfix:
+            QMessageBox.warning(
+                self,
+                "Invalid postfix",
+                "The postfix must not contain path separators.",
+            )
+            return
+
+        books = self.checked_books()
+        if not books:
+            QMessageBox.information(
+                self, "Nothing selected", "Select at least one book to convert."
+            )
+            return
+
+        converter = self.converter_edit.text().strip()
+        resolved = shutil.which(converter)
+        if not resolved:
+            QMessageBox.critical(
+                self,
+                "Converter not found",
+                f"Could not find or run ebook-convert:\n{converter}",
+            )
+            return
+        converter = resolved
+
+        tasks = []
+        for book in books:
+            input_path = book["path"]
+            output_path = output_path_for(input_path, postfix)
+            new_title = title_with_postfix(book["title"], postfix)
+            if not new_title:
+                new_title = os.path.splitext(os.path.basename(input_path))[0]
+            tasks.append(
+                {
+                    "input": input_path,
+                    "output": output_path,
+                    "title": new_title,
+                }
+            )
+
+        existing = [task for task in tasks if os.path.exists(task["output"])]
+        if existing:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setWindowTitle("Output already exists")
+            box.setText(f"{len(existing)} output file(s) already exist.")
+            box.setInformativeText(
+                "Yes: overwrite them\nNo: skip existing files\nCancel: do nothing"
+            )
+            box.setStandardButtons(
+                QMessageBox.StandardButton.Yes
+                | QMessageBox.StandardButton.No
+                | QMessageBox.StandardButton.Cancel
+            )
+            box.setDefaultButton(QMessageBox.StandardButton.No)
+            choice = box.exec()
+            if choice == QMessageBox.StandardButton.Cancel:
+                return
+            if choice == QMessageBox.StandardButton.No:
+                tasks = [
+                    task for task in tasks if not os.path.exists(task["output"])
+                ]
+                if not tasks:
+                    QMessageBox.information(
+                        self,
+                        "Nothing to do",
+                        "All selected outputs already exist and were skipped.",
+                    )
+                    return
+
+        self._converting = True
+        self.convert_btn.setEnabled(False)
+        self.scan_btn.setEnabled(False)
+        self.path_edit.setEnabled(False)
+        self.postfix_edit.setEnabled(False)
+        self.converter_edit.setEnabled(False)
+        self.browse_device_btn.setEnabled(False)
+        self.browse_converter_btn.setEnabled(False)
+        self.select_all_btn.setEnabled(False)
+        self.select_none_btn.setEnabled(False)
+        self.table.setEnabled(False)
+        self.stop_btn.setEnabled(True)
+        self.log_edit.clear()
+        self.progress.setVisible(True)
+        self.progress.setRange(0, len(tasks))
+        self.progress.setValue(0)
+        self.summary_label.setText(f"Converting 1/{len(tasks)}...")
+        self.log(f"Converting {len(tasks)} book(s) with {converter}")
+        self.statusBar().showMessage("Converting...")
+
+        thread = ConvertWorker(converter, tasks, self)
+        thread.progress.connect(self.on_convert_progress)
+        thread.log.connect(self.log)
+        thread.file_done.connect(self.on_file_done)
+        thread.finished_all.connect(self.on_convert_finished)
+        thread.finished.connect(self.on_convert_thread_finished)
+        thread.finished.connect(thread.deleteLater)
+        self.convert_thread = thread
+        thread.start()
+
+    def stop_convert(self):
+        if self.convert_thread is not None and self.convert_thread.isRunning():
+            self.log("Stopping...")
+            self.stop_btn.setEnabled(False)
+            self.convert_thread.stop()
+
+    def on_convert_progress(self, index, total, name):
+        self.progress.setRange(0, total)
+        self.progress.setValue(index - 1)
+        self.summary_label.setText(f"Converting {index}/{total}: {name}")
+        self.statusBar().showMessage(f"Converting {index}/{total}: {name}")
+
+    def on_file_done(self, input_path, success, output_path):
+        row = self._row_by_path.get(input_path)
+        if row is not None and row < len(self.books):
+            book = self.books[row]
+            item = self.table.item(row, 0)
+            if success:
+                book["fixable"] = False
+                book["status"] = f"Converted - {os.path.basename(output_path)}"
+                book["level"] = "ok"
+                if item is not None:
+                    self._populating = True
+                    blank = QTableWidgetItem()
+                    blank.setFlags(Qt.ItemFlag.NoItemFlags)
+                    self.table.setItem(row, 0, blank)
+                    self._populating = False
+                status_item = self.table.item(row, 4)
+                if status_item is not None:
+                    status_item.setText(book["status"])
+                    status_item.setForeground(STATUS_COLORS["ok"])
+            else:
+                book["status"] = "FAILED - see log"
+                book["level"] = "unknown"
+                status_item = self.table.item(row, 4)
+                if status_item is not None:
+                    status_item.setText(book["status"])
+                    status_item.setForeground(STATUS_COLORS["unknown"])
+        self.progress.setValue(self.progress.value() + 1)
+
+        if success and output_path and output_path not in self._paths:
+            try:
+                new_book = analyze_book(output_path, self._root)
+            except Exception:
+                new_book = None
+            if new_book is not None:
+                self.add_book(new_book)
+
+    def on_convert_finished(self, succeeded, failed):
+        self._converting = False
+        self.progress.setValue(self.progress.maximum())
+        self.log(f"Finished: {succeeded} converted, {failed} failed.")
+        self.statusBar().showMessage(
+            f"Finished: {succeeded} converted, {failed} failed."
+        )
+        self.update_controls()
+        if succeeded or failed:
+            QMessageBox.information(
+                self,
+                "Conversion finished",
+                f"Converted: {succeeded}\nFailed: {failed}\n\nSee the log for details.",
+            )
+
+    def on_convert_thread_finished(self):
+        self.convert_thread = None
+        self.progress.setVisible(False)
+        self.stop_btn.setEnabled(False)
+        self.convert_btn.setEnabled(False)
+        self.scan_btn.setEnabled(True)
+        self.path_edit.setEnabled(True)
+        self.postfix_edit.setEnabled(True)
+        self.converter_edit.setEnabled(True)
+        self.browse_device_btn.setEnabled(True)
+        self.browse_converter_btn.setEnabled(True)
+        self.select_all_btn.setEnabled(True)
+        self.select_none_btn.setEnabled(True)
+        self.table.setEnabled(True)
+        self.update_controls()
+
+    def closeEvent(self, event):
+        for thread in (self.scan_thread, self.convert_thread):
+            if thread is not None and thread.isRunning():
+                if hasattr(thread, "stop"):
+                    thread.stop()
+                thread.wait(4000)
+        super().closeEvent(event)
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName("Kindle Font Enabler")
+    window = MainWindow()
+    window.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
