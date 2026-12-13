@@ -1,9 +1,26 @@
 #!/usr/bin/env python3
-"""Kindle font enabler.
+"""Kindle Font Enabler 1.2.0
 
-Scans a Kindle device, flags books that are limited to the device's built-in
-fonts (old MOBI7 / PalmDOC files), and converts selected ones to AZW3/KF8
-with calibre's ebook-convert so that custom fonts become selectable.
+Description
+-----------
+Scans a Kindle device mounted on a Linux or Windows computer, lists its books,
+flags the ones that are limited to the device's four built-in fonts (old
+MOBI7 / PalmDOC files), and converts selected books to AZW3/KF8 with calibre's
+ebook-convert so custom fonts become selectable.
+
+Converted files are written next to the originals. The postfix is appended to
+both the filename and the title shown in the Kindle library, and a matching
+.sdr sidecar folder is created when possible.
+
+This tool runs on the computer the Kindle is connected to, not on the Kindle
+itself. On Windows the default Kindle drive is auto-detected (e.g. K:\\) and
+the converter can be a path such as C:\\software\\calibre\\ebook-convert.exe.
+
+Version notes
+-------------
+1.2.0  Windows support, platform-aware Kindle/calibre defaults, About dialog.
+1.1.0  Sortable columns, optional original removal, .sdr sidecar creation.
+1.0.0  Initial release: scan Kindle, detect MOBI7, convert to AZW3.
 """
 
 import os
@@ -36,9 +53,38 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-DEFAULT_DEVICE_PATH = "/media/hhy06/KPW/"
-DEFAULT_CONVERTER = "/usr/bin/ebook-convert"
+__version__ = "1.2.0"
+
+DESCRIPTION = (
+    "Scans a Kindle connected to a Linux or Windows computer, flags books "
+    "that only support the device's built-in fonts (MOBI7/PalmDOC), and "
+    "converts selected books to AZW3/KF8 with calibre's ebook-convert. "
+    "Output is written next to the original; the postfix is added to the "
+    "filename and the library title, and a matching .sdr sidecar folder is "
+    "created when possible."
+)
+
+VERSION_NOTES = (
+    "1.2.0 - Windows support, automatic Kindle drive/calibre detection, "
+    "About dialog.\n"
+    "1.1.0 - Sortable columns, optional original removal, .sdr creation.\n"
+    "1.0.0 - Initial release: scan, detect MOBI7, convert to AZW3."
+)
+
+IS_WINDOWS = os.name == "nt"
+
+LINUX_DEFAULT_DEVICE_PATH = "/media/hhy06/KPW/"
+WINDOWS_FALLBACK_DEVICE_PATH = "K:\\"
 DEFAULT_POSTFIX = "-fontmod"
+
+SKIP_DIR_NAMES = {
+    "$recycle.bin",
+    "system volume information",
+    "recycler",
+    "config.msi",
+    "found.000",
+    "$winreagent",
+}
 
 BOOK_EXTENSIONS = {
     ".mobi",
@@ -60,6 +106,86 @@ STATUS_COLORS = {
     "na": QColor(0x75, 0x75, 0x75),
     "unknown": QColor(0xB2, 0x6A, 0x00),
 }
+
+
+def windows_kindle_drive():
+    """Return the best removable drive on Windows, preferring a Kindle label."""
+    try:
+        import ctypes
+
+        windll = getattr(ctypes, "windll", None)
+        if windll is None:
+            return None
+        kernel32 = windll.kernel32
+        kernel32.GetLogicalDrives.restype = ctypes.c_ulong
+        kernel32.GetDriveTypeW.argtypes = [ctypes.c_wchar_p]
+        kernel32.GetDriveTypeW.restype = ctypes.c_uint
+        kernel32.GetVolumeInformationW.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.POINTER(ctypes.c_wchar),
+            ctypes.c_uint,
+            ctypes.POINTER(ctypes.c_uint),
+            ctypes.POINTER(ctypes.c_uint),
+            ctypes.POINTER(ctypes.c_uint),
+            ctypes.c_wchar_p,
+            ctypes.c_uint,
+        ]
+        kernel32.GetVolumeInformationW.restype = ctypes.c_int
+        mask = kernel32.GetLogicalDrives()
+    except Exception:
+        return None
+
+    drives = []
+    for index in range(26):
+        if not mask & (1 << index):
+            continue
+        root = f"{chr(ord('A') + index)}:\\"
+        try:
+            if kernel32.GetDriveTypeW(root) != 2:
+                continue
+            volume_name = ctypes.create_unicode_buffer(261)
+            kernel32.GetVolumeInformationW(
+                root, volume_name, len(volume_name), None, None, None, None, 0
+            )
+            drives.append((root, volume_name.value))
+        except Exception:
+            continue
+
+    for root, label in drives:
+        if "kindle" in label.lower():
+            return root
+    if drives:
+        return drives[0][0]
+    return None
+
+
+def default_device_path():
+    if IS_WINDOWS:
+        return windows_kindle_drive() or WINDOWS_FALLBACK_DEVICE_PATH
+    return LINUX_DEFAULT_DEVICE_PATH
+
+
+def default_converter_path():
+    found = shutil.which("ebook-convert")
+    if found:
+        return found
+    if IS_WINDOWS:
+        candidates = []
+        for env_name in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+            base = os.environ.get(env_name)
+            if not base:
+                continue
+            candidates.extend(
+                [
+                    os.path.join(base, "Calibre2", "ebook-convert.exe"),
+                    os.path.join(base, "Calibre", "ebook-convert.exe"),
+                ]
+            )
+        for candidate in candidates:
+            if os.path.isfile(candidate):
+                return candidate
+        return "C:\\Program Files\\Calibre2\\ebook-convert.exe"
+    return "/usr/bin/ebook-convert"
 
 
 class CheckTableWidgetItem(QTableWidgetItem):
@@ -313,12 +439,30 @@ def output_path_for(path, postfix):
     folder = os.path.dirname(path)
     stem = os.path.splitext(os.path.basename(path))[0]
     suffix = f"{postfix}.azw3"
-    max_stem_bytes = 255 - len(suffix.encode("utf-8"))
-    encoded = stem.encode("utf-8")
-    if len(encoded) > max_stem_bytes:
-        encoded = encoded[:max_stem_bytes]
-        stem = encoded.decode("utf-8", "ignore")
+    if IS_WINDOWS:
+        max_stem = max(1, 255 - len(suffix))
+        if len(stem) > max_stem:
+            stem = stem[:max_stem]
+    else:
+        max_stem_bytes = 255 - len(suffix.encode("utf-8"))
+        encoded = stem.encode("utf-8")
+        if len(encoded) > max_stem_bytes:
+            encoded = encoded[:max_stem_bytes]
+            stem = encoded.decode("utf-8", "ignore")
     return os.path.join(folder, f"{stem}{suffix}")
+
+
+def validate_postfix(postfix):
+    if "/" in postfix or "\\" in postfix or "\x00" in postfix:
+        return "The postfix must not contain path separators."
+    if IS_WINDOWS:
+        invalid = sorted({char for char in postfix if char in '<>:"|?*'})
+        if invalid:
+            return (
+                "The postfix contains characters not allowed in Windows "
+                f"filenames: {' '.join(invalid)}"
+            )
+    return None
 
 
 def title_with_postfix(title, postfix):
@@ -347,7 +491,9 @@ def find_books(root):
     paths = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(
-            name for name in dirnames if not name.startswith(".")
+            name
+            for name in dirnames
+            if not name.startswith(".") and name.lower() not in SKIP_DIR_NAMES
         )
         for filename in sorted(filenames):
             if filename.startswith(".") or filename.startswith("._"):
@@ -445,6 +591,9 @@ class ConvertWorker(QThread):
             ]
             self.log.emit("  " + " ".join(shlex.quote(part) for part in command))
             started = time.time()
+            creationflags = 0
+            if IS_WINDOWS:
+                creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             try:
                 self._proc = subprocess.Popen(
                     command,
@@ -452,6 +601,7 @@ class ConvertWorker(QThread):
                     stderr=subprocess.STDOUT,
                     encoding="utf-8",
                     errors="replace",
+                    creationflags=creationflags,
                 )
                 output = self._proc.communicate()[0] or ""
                 return_code = self._proc.returncode
@@ -505,7 +655,7 @@ class ConvertWorker(QThread):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Kindle Font Enabler")
+        self.setWindowTitle(f"Kindle Font Enabler {__version__}")
         self.resize(1150, 760)
 
         self.books = []
@@ -524,8 +674,10 @@ class MainWindow(QMainWindow):
 
         device_row = QHBoxLayout()
         device_row.addWidget(QLabel("Kindle device:"))
-        self.path_edit = QLineEdit(DEFAULT_DEVICE_PATH)
-        self.path_edit.setPlaceholderText("e.g. /media/youruser/KPW/")
+        self.path_edit = QLineEdit(default_device_path())
+        self.path_edit.setPlaceholderText(
+            "e.g. K:\\" if IS_WINDOWS else "e.g. /media/youruser/KPW/"
+        )
         device_row.addWidget(self.path_edit, 1)
         self.browse_device_btn = QPushButton("Browse...")
         self.browse_device_btn.clicked.connect(self.browse_device)
@@ -545,7 +697,7 @@ class MainWindow(QMainWindow):
         option_row.addWidget(self.postfix_edit)
         option_row.addSpacing(16)
         option_row.addWidget(QLabel("ebook-convert:"))
-        self.converter_edit = QLineEdit(DEFAULT_CONVERTER)
+        self.converter_edit = QLineEdit(default_converter_path())
         option_row.addWidget(self.converter_edit, 1)
         self.browse_converter_btn = QPushButton("Browse...")
         self.browse_converter_btn.clicked.connect(self.browse_converter)
@@ -622,7 +774,19 @@ class MainWindow(QMainWindow):
         self.log_edit.setMinimumHeight(130)
         layout.addWidget(self.log_edit)
 
-        self.statusBar().showMessage("Ready.")
+        help_menu = self.menuBar().addMenu("&Help")
+        about_action = help_menu.addAction("&About Kindle Font Enabler")
+        about_action.triggered.connect(self.show_about)
+
+        self.statusBar().showMessage(f"Ready. Version {__version__}.")
+
+    def show_about(self):
+        QMessageBox.about(
+            self,
+            f"Kindle Font Enabler {__version__}",
+            f"{DESCRIPTION}\n\nVersion notes:\n{VERSION_NOTES}\n\n"
+            f"Running on: {'Windows' if IS_WINDOWS else 'Linux'}",
+        )
 
     def log(self, text):
         self.log_edit.appendPlainText(text)
@@ -630,19 +794,31 @@ class MainWindow(QMainWindow):
         scrollbar.setValue(scrollbar.maximum())
 
     def browse_device(self):
+        initial = self.path_edit.text().strip().strip('"') or default_device_path()
+        if not os.path.isdir(initial):
+            initial = os.path.abspath(os.sep)
         folder = QFileDialog.getExistingDirectory(
             self,
             "Select Kindle device",
-            self.path_edit.text().strip() or "/media",
+            initial,
         )
         if folder:
             self.path_edit.setText(folder)
 
     def browse_converter(self):
+        initial = os.path.dirname(self.converter_edit.text().strip().strip('"'))
+        if not initial:
+            initial = "C:\\" if IS_WINDOWS else "/usr/bin"
+        file_filter = (
+            "Executables (*.exe);;All files (*)"
+            if IS_WINDOWS
+            else "All files (*)"
+        )
         path, _ = QFileDialog.getOpenFileName(
             self,
             "Select ebook-convert",
-            os.path.dirname(self.converter_edit.text().strip()) or "/usr/bin",
+            initial,
+            file_filter,
         )
         if path:
             self.converter_edit.setText(path)
@@ -650,10 +826,12 @@ class MainWindow(QMainWindow):
     def start_scan(self):
         if self._scanning or self._converting:
             return
-        root = self.path_edit.text().strip()
+        root = self.path_edit.text().strip().strip('"')
         if not root:
             QMessageBox.warning(self, "No device path", "Please choose a device path.")
             return
+        if IS_WINDOWS and len(root) == 2 and root[1] == ":":
+            root += "\\"
         root = os.path.abspath(os.path.expanduser(root))
         self.path_edit.setText(root)
         if not os.path.isdir(root):
@@ -846,12 +1024,9 @@ class MainWindow(QMainWindow):
         if self._scanning or self._converting:
             return
         postfix = self.postfix_edit.text()
-        if "/" in postfix or "\\" in postfix or "\x00" in postfix:
-            QMessageBox.warning(
-                self,
-                "Invalid postfix",
-                "The postfix must not contain path separators.",
-            )
+        postfix_error = validate_postfix(postfix)
+        if postfix_error:
+            QMessageBox.warning(self, "Invalid postfix", postfix_error)
             return
 
         books = self.checked_books()
@@ -861,13 +1036,16 @@ class MainWindow(QMainWindow):
             )
             return
 
-        converter = self.converter_edit.text().strip()
+        converter = self.converter_edit.text().strip().strip('"')
         resolved = shutil.which(converter)
+        if not resolved and os.path.isfile(converter):
+            resolved = converter
         if not resolved:
             QMessageBox.critical(
                 self,
                 "Converter not found",
-                f"Could not find or run ebook-convert:\n{converter}",
+                f"Could not find or run ebook-convert:\n{converter}\n\n"
+                "On Windows, use the full path to ebook-convert.exe.",
             )
             return
         converter = resolved
@@ -1050,8 +1228,12 @@ class MainWindow(QMainWindow):
 
 
 def main():
+    if "--version" in sys.argv:
+        print(f"Kindle Font Enabler {__version__}")
+        return
     app = QApplication(sys.argv)
     app.setApplicationName("Kindle Font Enabler")
+    app.setApplicationVersion(__version__)
     window = MainWindow()
     window.show()
     sys.exit(app.exec())
